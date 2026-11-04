@@ -159,6 +159,16 @@ test("a new payment dispenses the selected pin once and is logged as evm", async
   assert.ok(w.health.lastPaymentAt);
 });
 
+test("two payments of the same amount in different transactions both dispense", async () => {
+  const a = fakeChain({ head: 1000 });
+  const w = setup({ "https://rpc-a.example/v2/SECRETKEY123": a.provider });
+  await _test.tick(w);
+  a.head = 1010;
+  a.logs.push(transfer(USDC, 1005, 1_000_003), transfer(USDC, 1005, 1_000_003)); // selection 3 -> pin 518
+  await _test.tick(w);
+  assert.deepStrictEqual(calls.dispensed, [{ pin: 518, currency: "USDC" }, { pin: 518, currency: "USDC" }]);
+});
+
 test("one eth_getLogs per block range, for transfers to us of any token", async () => {
   const a = fakeChain({ head: 1000 });
   const w = setup({ "https://rpc-a.example/v2/SECRETKEY123": a.provider });
@@ -431,6 +441,27 @@ test("a payment pushed while the poll is handling it dispenses once", async (t) 
   assert.deepStrictEqual(calls.dispensed, [{ pin: 517, currency: "USDT" }]);
   assert.deepStrictEqual(w.health.paymentsFirstSeenBy, { subscription: 0, poll: 1 });
   assert.strictEqual(sock.terminated, false, "the payment predates the subscription, so it wasn't missed");
+});
+
+test("one payment that the two RPCs report differently dispenses once (2026-10-31 double vend)", async (t) => {
+  const a = fakeChain({ head: 1000 });
+  const w = setupSubscription(t, { "https://rpc-a.example/v2/SECRETKEY123": a.provider });
+  await _test.tick(w);
+  const sock = sockets[0];
+  const ids = openAndSubscribe(sock);
+  const hash = "0x77a84fcd" + "0".repeat(56);
+  const polled = { ...transfer(USDC, 1001, 3_000_006), transactionHash: hash, logIndex: "0xe" }; // selection 6 -> pin 528
+  // The subscription's RPC numbers and spells the same transfer differently.
+  push(sock, ids[USDC], { ...polled, transactionHash: hash.toUpperCase().replace("0X", "0x"), logIndex: "0x3", data: hex(3_000_006) });
+  await flush();
+  assert.deepStrictEqual(calls.dispensed, [{ pin: 528, currency: "USDC" }]);
+
+  a.logs.push(polled);
+  a.head = 1010;
+  await _test.tick(w);
+  assert.strictEqual(calls.dispensed.length, 1);
+  assert.deepStrictEqual(w.health.paymentsFirstSeenBy, { subscription: 1, poll: 0 });
+  assert.strictEqual(sock.terminated, false, "the subscription had it, so it isn't dropped as having missed it");
 });
 
 test("a reorged-out log is ignored", async (t) => {

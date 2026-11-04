@@ -169,7 +169,8 @@ const createWatcher = (network, paymentAddress) => {
     cursorAt: null,
     range: MAX_LOG_RANGE,
     rangeCap: MAX_LOG_RANGE,
-    processed: new Set(),
+    // Payment key -> { source, logIndex } of the copy that was handled.
+    processed: new Map(),
     // Logs being handled right now, so the subscription and the poll can't both take one.
     inFlight: new Set(),
     wssUrls,
@@ -210,12 +211,20 @@ const switchRpc = (w) => {
   console.error(`[EVM] ${w.label}: switching to ${w.health.rpcHost}`);
 };
 
-const remember = (set, key) => {
-  set.add(key);
-  if (set.size > PROCESSED_KEPT) {
-    set.delete(set.values().next().value);
+const remember = (map, key, value) => {
+  map.set(key, value);
+  if (map.size > PROCESSED_KEPT) {
+    map.delete(map.keys().next().value);
   }
 };
+
+// One key per payment, whichever RPC reports it: the transfer itself (tx, token, sender,
+// amount), normalised, not the RPC's logIndex. The subscription and the poll use different
+// RPCs, and on 2026-10-31 their copies of one Hyperliquid payment got different keys, so it
+// dispensed twice. Two identical transfers in one transaction would count once.
+const quantity = (h) => String(h).toLowerCase().replace(/^0x0*(?=.)/, "0x");
+const paymentKey = (log) =>
+  [log.transactionHash, log.address, log.topics?.[1], log.data].map(quantity).join(":");
 
 // Moves the cursor forward without checking the blocks in between, and says so.
 const skipTo = (w, newCursor, reason) => {
@@ -244,8 +253,16 @@ const skipTo = (w, newCursor, reason) => {
 
 // source is "subscription" (pushed as its block was made) or "poll".
 async function handleLog(w, log, source = "poll") {
-  const key = `${log.transactionHash}:${log.logIndex}`;
-  if (log.removed || w.processed.has(key) || w.inFlight.has(key)) return;
+  if (log.removed) return;
+  const key = paymentKey(log);
+  const seen = w.processed.get(key);
+  if (seen && seen.logIndex !== log.logIndex) {
+    console.log(
+      `[EVM] ${w.label}: ${source} copy of tx ${log.transactionHash} skipped, already handled ` +
+        `from the ${seen.source} (logIndex ${log.logIndex} here, ${seen.logIndex} there)`,
+    );
+  }
+  if (seen || w.inFlight.has(key)) return;
   const stablecoin = w.tokensByAddress[String(log.address).toLowerCase()];
   if (!stablecoin) return;
   w.inFlight.add(key);
@@ -265,8 +282,9 @@ async function handleNewLog(w, log, source, key, stablecoin) {
     const block = await w.provider.send("eth_getBlockByNumber", [log.blockNumber, false]);
     paidAt = parseInt(block.timestamp, 16) * 1000;
   }
-  remember(w.processed, key);
+  remember(w.processed, key, { source, logIndex: log.logIndex });
   w.health.paymentsFirstSeenBy[source]++;
+  console.log(`[EVM] ${w.label}: tx ${log.transactionHash} (logIndex ${log.logIndex}) first seen by the ${source}`);
   const sub = w.health.subscription;
   if (source === "poll" && sub && sub.connected && paidAt > sub.connectedSince + SUB_MISSED_GRACE_MS) {
     w.socket.drop(`missed a payment the poll found (tx ${log.transactionHash})`);
