@@ -5,6 +5,8 @@ const { isServiceEnabled } = require("./env");
 const { getSparkHealth } = require("./listeners/sparkL");
 const { getSolanaHealth } = require("./listeners/solanaL");
 const { getEvmHealth } = require("./listeners/evmL");
+const { getLightningHealth } = require("./listeners/lightningL");
+const { getArkadeHealth } = require("./listeners/arkadeL");
 const { getLedgerHealth } = require("./ledger");
 
 // ---------------------------------------------------------------- process + host stats
@@ -168,6 +170,8 @@ const setupHealthEndpoint = (app) => {
       unhandledRejections,
       lastUnhandledRejection,
       spark,
+      lightning: isServiceEnabled("lightning") ? getLightningHealth() : null,
+      arkade: isServiceEnabled("arkade") ? getArkadeHealth() : null,
       solana: isServiceEnabled("solana") ? getSolanaHealth() : null,
       evm: isServiceEnabled("evm") ? getEvmHealth() : null,
       ledger: getLedgerHealth(),

@@ -8,6 +8,8 @@ const NETWORKS = {
     // rpcFallbacks in order when the current RPC keeps failing (EVM_RPC_<NAME> overrides).
     rpc: "https://polygon-bor-rpc.publicnode.com",
     rpcFallbacks: ["https://polygon.drpc.org"],
+    // Websocket RPCs that push new payments (eth_subscribe); EVM_WSS_<NAME> overrides.
+    wss: ["wss://polygon-bor-rpc.publicnode.com", "wss://polygon.drpc.org"],
     stablecoins: [
       {
         symbol: "USDC",
@@ -27,6 +29,7 @@ const NETWORKS = {
     // mainnet.base.org rate-limits eth_getLogs (429).
     rpc: "https://base-rpc.publicnode.com",
     rpcFallbacks: ["https://mainnet.base.org", "https://base.drpc.org"],
+    wss: ["wss://base-rpc.publicnode.com", "wss://base.drpc.org"],
     stablecoins: [
       {
         symbol: "USDC",
@@ -40,6 +43,8 @@ const NETWORKS = {
     name: "Arbitrum",
     rpc: "https://arb1.arbitrum.io/rpc",
     rpcFallbacks: ["https://arbitrum.drpc.org"],
+    // arb1.arbitrum.io has no websocket.
+    wss: ["wss://arbitrum-one-rpc.publicnode.com", "wss://arbitrum.drpc.org"],
     stablecoins: [
       {
         symbol: "USDC.e",
@@ -59,6 +64,7 @@ const NETWORKS = {
     // Ankr's endpoint requires an API key now.
     rpc: "https://mainnet.optimism.io",
     rpcFallbacks: ["https://optimism-rpc.publicnode.com"],
+    wss: ["wss://optimism-rpc.publicnode.com", "wss://optimism.drpc.org"],
     stablecoins: [
       {
         symbol: "USDC",
@@ -71,6 +77,8 @@ const NETWORKS = {
     implementation: "EVM",
     name: "Hyperliquid",
     rpc: "https://rpc.hyperliquid.xyz/evm",
+    // rpc.hyperliquid.xyz has no websocket.
+    wss: ["wss://hyperliquid.drpc.org"],
     paymentAddress: HYPEREVM_PAYMENT_ADDRESS,
     stablecoins: [
       {
@@ -93,6 +101,7 @@ const NETWORKS = {
   citrea: {
     implementation: "EVM",
     name: "Citrea",
+    // Polled only: Citrea's RPC answers eth_subscribe with "Method not found".
     rpc: "https://rpc.mainnet.citrea.xyz",
     paymentAddress: "0xD5184c0d23f7551DB7c8c4a3a3c5F1685059A09c",
     stablecoins: [

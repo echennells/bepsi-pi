@@ -264,7 +264,10 @@ test("blocks within HEAD_LAG_BLOCKS of the head wait for the next poll", async (
   assert.deepStrictEqual(calls.dispensed, [{ pin: 516, currency: "USDC" }]);
 });
 
-test("after an outage, catch-up goes back at most 10 minutes and the rest is reported", async () => {
+test("after an outage, catch-up goes back at most 10 minutes and the rest is reported", async (t) => {
+  // A frozen clock: one millisecond passing between setting cursorAt and the poll shrinks
+  // the kept window by a block, which failed this test every time on the Pi.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const a = fakeChain({ head: 1000 }); // blocks 2 s apart
   const w = setup({ "https://rpc-a.example/v2/SECRETKEY123": a.provider });
   await _test.tick(w);
@@ -314,3 +317,202 @@ test("an RPC that insists on a token address (publicnode) gets one query per tok
   assert.deepStrictEqual(calls.dispensed, [{ pin: 524, currency: "USDT" }]);
 });
 
+
+// ---------------------------------------------------------------- websocket subscription
+const { EventEmitter } = require("node:events");
+const HEARTBEAT_MS = require("../src/resilient-socket").DEFAULTS.heartbeatMs;
+
+let sockets = [];
+class FakeSocket extends EventEmitter {
+  constructor(url) {
+    super();
+    this.url = url;
+    this.sent = [];
+    this.terminated = false;
+    sockets.push(this);
+  }
+
+  send(s) {
+    this.sent.push(JSON.parse(s));
+  }
+
+  // The real ws emits "close" shortly after terminate(); the tests emit it themselves.
+  terminate() {
+    this.terminated = true;
+  }
+}
+const message = (sock, obj) => sock.emit("message", Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...obj })));
+const reply = (sock, id, result) => message(sock, { id, result });
+const push = (sock, subscription, log) => message(sock, { method: "eth_subscription", params: { subscription, result: log } });
+const flush = async () => {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+};
+// Opens the socket and accepts every eth_subscribe; returns the subscription id per token.
+const openAndSubscribe = (sock) => {
+  sock.emit("open");
+  const ids = {};
+  for (const m of sock.sent.filter((s) => s.method === "eth_subscribe")) {
+    ids[m.params[1].address] = `0xsub${m.id}`;
+    reply(sock, m.id, ids[m.params[1].address]);
+  }
+  return ids;
+};
+const WSS_A = "wss://ws-a.example/v2/SECRETKEY123";
+const WSS_B = "wss://ws-b.example";
+const setupSubscription = (t, providers = {}) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  sockets = [];
+  _test.setSocketFactory((url) => new FakeSocket(url));
+  const w = setup(providers);
+  // setup() builds a watcher without websockets; this one has two.
+  const ws = _test.createWatcher({ ...network(), wss: [WSS_A, WSS_B] }, PAY_TO);
+  _test.runSubscription(ws);
+  assert.strictEqual(w.health.subscription, null, "no websocket configured, no subscription");
+  return ws;
+};
+
+test("a pushed payment dispenses at once, and the poll later skips it", async (t) => {
+  const a = fakeChain({ head: 1000 });
+  const w = setupSubscription(t, { "https://rpc-a.example/v2/SECRETKEY123": a.provider });
+  await _test.tick(w);
+  const sock = sockets[0];
+  assert.strictEqual(sock.url, WSS_A);
+  const ids = openAndSubscribe(sock);
+  const subs = sock.sent.filter((m) => m.method === "eth_subscribe");
+  assert.deepStrictEqual(subs.map((m) => m.params[1].address), [USDC, USDT], "one subscription per token");
+  assert.deepStrictEqual(subs[0].params[1].topics, [TRANSFER, null, pad(PAY_TO)]);
+  assert.strictEqual(w.health.subscription.connected, true);
+  assert.strictEqual(w.health.subscription.host, "ws-a.example");
+  assert.doesNotMatch(JSON.stringify(w.health), /SECRETKEY123/);
+
+  const log = transfer(USDC, 1001, 1_000_003); // selection 3 -> pin 518
+  a.logs.push(log);
+  push(sock, ids[USDC], log);
+  await flush();
+  assert.deepStrictEqual(calls.dispensed, [{ pin: 518, currency: "USDC" }]);
+  assert.ok(!a.requests.includes("eth_getBlockByNumber"), "no RPC round trip before dispensing");
+
+  a.head = 1010;
+  await _test.tick(w);
+  assert.strictEqual(calls.dispensed.length, 1);
+  assert.deepStrictEqual(w.health.paymentsFirstSeenBy, { subscription: 1, poll: 0 });
+  assert.strictEqual(sock.terminated, false);
+});
+
+test("a payment pushed while the poll is handling it dispenses once", async (t) => {
+  const a = fakeChain({ head: 1000 });
+  let blocked = false;
+  let release;
+  const gate = new Promise((r) => {
+    release = r;
+  });
+  const slow = {
+    send: async (method, params) => {
+      if (method === "eth_getBlockByNumber") {
+        blocked = true;
+        await gate;
+      }
+      return a.provider.send(method, params);
+    },
+  };
+  const w = setupSubscription(t, { "https://rpc-a.example/v2/SECRETKEY123": slow });
+  await _test.tick(w);
+  const sock = sockets[0];
+  const ids = openAndSubscribe(sock);
+  const log = transfer(USDT, 1001, 1_000_002);
+  a.logs.push(log);
+  a.head = 1010;
+  const polling = _test.tick(w);
+  while (!blocked) await flush();
+  push(sock, ids[USDT], log);
+  await flush();
+  release();
+  await polling;
+  assert.deepStrictEqual(calls.dispensed, [{ pin: 517, currency: "USDT" }]);
+  assert.deepStrictEqual(w.health.paymentsFirstSeenBy, { subscription: 0, poll: 1 });
+  assert.strictEqual(sock.terminated, false, "the payment predates the subscription, so it wasn't missed");
+});
+
+test("a reorged-out log is ignored", async (t) => {
+  const w = setupSubscription(t);
+  const sock = sockets[0];
+  const ids = openAndSubscribe(sock);
+  push(sock, ids[USDC], { ...transfer(USDC, 1001, 1_000_001), removed: true });
+  await flush();
+  assert.strictEqual(calls.dispensed.length, 0);
+});
+
+test("a socket that goes quiet is dropped and reopened", (t) => {
+  const w = setupSubscription(t);
+  const first = sockets[0];
+  openAndSubscribe(first);
+  t.mock.timers.tick(HEARTBEAT_MS);
+  assert.ok(first.sent.some((m) => m.method === "eth_blockNumber"), "heartbeat asks for the head");
+  t.mock.timers.tick(HEARTBEAT_MS * 2);
+  assert.strictEqual(first.terminated, true);
+  assert.match(w.health.subscription.lastError.message, /no reply for 90s/);
+  first.emit("close");
+  assert.strictEqual(w.health.subscription.connected, false);
+  assert.strictEqual(w.health.subscription.disconnectedSince, Date.now());
+  t.mock.timers.tick(5 * 1000);
+  assert.strictEqual(sockets.length, 2, "reconnects 5 s later");
+  assert.strictEqual(sockets[1].url, WSS_A, "a connection that lasted stays on the same RPC");
+  openAndSubscribe(sockets[1]);
+  assert.strictEqual(w.health.subscription.connected, true);
+  assert.strictEqual(w.health.subscription.disconnectedSince, null);
+});
+
+test("a backend whose head stops moving is dropped; a moving head is fine", (t) => {
+  const w = setupSubscription(t);
+  const sock = sockets[0];
+  openAndSubscribe(sock);
+  const answerHeartbeats = (count, headFor) => {
+    for (let i = 0; i < count && !sock.terminated; i++) {
+      t.mock.timers.tick(HEARTBEAT_MS);
+      if (!sock.terminated) reply(sock, sock.sent[sock.sent.length - 1].id, hex(headFor(i)));
+    }
+  };
+  answerHeartbeats(10, (i) => 1000 + i);
+  assert.strictEqual(sock.terminated, false);
+  answerHeartbeats(10, () => 2000);
+  assert.strictEqual(sock.terminated, true);
+  assert.match(w.health.subscription.lastError.message, /head stuck at block 2000/);
+});
+
+test("a refused subscription moves to the next RPC and backs off", (t) => {
+  const w = setupSubscription(t);
+  const first = sockets[0];
+  first.emit("open");
+  const ask = first.sent.find((m) => m.method === "eth_subscribe");
+  message(first, { id: ask.id, error: { code: -32601, message: "Method not found" } });
+  assert.strictEqual(first.terminated, true);
+  assert.match(w.health.subscription.lastError.message, /subscribe refused: Method not found/);
+  first.emit("close");
+  t.mock.timers.tick(5 * 1000);
+  assert.strictEqual(sockets[1].url, WSS_B);
+  assert.strictEqual(w.health.subscription.host, "ws-b.example");
+  sockets[1].emit("error", new Error("Unexpected server response: 405"));
+  sockets[1].emit("close");
+  t.mock.timers.tick(10 * 1000 - 1);
+  assert.strictEqual(sockets.length, 2, "second retry waits 10 s");
+  t.mock.timers.tick(1);
+  assert.strictEqual(sockets[2].url, WSS_A);
+  assert.strictEqual(w.health.subscription.reconnects, 2);
+  assert.match(w.health.subscription.lastError.message, /405/);
+});
+
+test("the poll finding a payment the subscription never pushed drops the subscription", async (t) => {
+  const a = fakeChain({ head: 1000 });
+  const w = setupSubscription(t, { "https://rpc-a.example/v2/SECRETKEY123": a.provider });
+  await _test.tick(w);
+  const sock = sockets[0];
+  openAndSubscribe(sock);
+  t.mock.timers.tick(60 * 1000);
+  a.head = 1040;
+  a.logs.push(transfer(USDC, 1035, 1_000_001)); // made 10 s ago, 50 s after we subscribed
+  await _test.tick(w);
+  assert.deepStrictEqual(calls.dispensed, [{ pin: 516, currency: "USDC" }]);
+  assert.deepStrictEqual(w.health.paymentsFirstSeenBy, { subscription: 0, poll: 1 });
+  assert.strictEqual(sock.terminated, true);
+  assert.match(w.health.subscription.lastError.message, /missed a payment the poll found/);
+});

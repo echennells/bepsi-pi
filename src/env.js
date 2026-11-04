@@ -1,13 +1,16 @@
 require("dotenv").config();
 
-// Inject datetime into console.log
-const myLog = console.log;
-console.log = (...args) => {
-  myLog.apply(
-    console,
-    [`[${new Date().toISOString().substring(11, 23)}] -`].concat(...args),
-  );
-};
+// Inject datetime into console.log, console.warn and console.error, so both pm2 logs (out
+// and error) carry timestamps.
+for (const level of ["log", "warn", "error"]) {
+  const original = console[level];
+  console[level] = (...args) => {
+    original.apply(
+      console,
+      [`[${new Date().toISOString().substring(11, 23)}] -`].concat(...args),
+    );
+  };
+}
 
 // Resilient environment variable checking
 // Only warn about missing variables, don't crash the entire application

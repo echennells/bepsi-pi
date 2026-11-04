@@ -1,8 +1,10 @@
 const { ethers } = require("ethers");
+const WebSocket = require("ws");
 const { dispenseFromPayments, logPayment } = require("../machine");
 const { VENDOR_SELECTION_TO_PIN_MAPPING, NETWORKS } = require("../constants");
 const { randomPin } = require("../common");
 const { PAYMENT_ADDRESS } = require("../env");
+const { createResilientSocket } = require("../resilient-socket");
 
 // ethers' contract.on() polls in the background and drops RPC errors on the floor: when
 // polygon-rpc.com and Ankr's Optimism endpoint started demanding API keys, those two
@@ -44,6 +46,17 @@ const PROCESSED_KEPT = 1000;
 // A poll failing every 15 s would flood the log: after the first failure, repeat at most this often.
 const ERROR_LOG_EVERY_MS = 15 * 60 * 1000;
 
+// Where a network has a free websocket RPC, payments are also pushed to us (eth_subscribe
+// "logs") about half a second after their block, instead of the poll's 4-19 s. The poll
+// stays on as the safety net: a subscription can die without a word, like the LNbits
+// socket did on 2026-10-28. The connection is the shared resilient socket (timeouts,
+// heartbeat, retries); its heartbeat here is eth_blockNumber, which also catches a backend
+// that stopped following the chain.
+const SUB_STUCK_HEAD_MS = 2 * 60 * 1000;
+// The poll finding a payment from a block made this long after we subscribed means the
+// subscription missed it.
+const SUB_MISSED_GRACE_MS = 10 * 1000;
+
 const TRANSFER_TOPIC = ethers.utils.id("Transfer(address,address,uint256)");
 
 const hex = (n) => "0x" + n.toString(16);
@@ -67,6 +80,16 @@ const rpcUrlsFor = (network) => {
   return [network.rpc, ...(network.rpcFallbacks || [])];
 };
 
+// EVM_WSS_<NETWORK> replaces a network's websocket list the same way; "none" turns the
+// subscription off.
+const wssUrlsFor = (network) => {
+  const override = process.env[`EVM_WSS_${network.name.toUpperCase()}`];
+  if (override) {
+    return override.trim() === "none" ? [] : override.split(",").map((u) => u.trim()).filter(Boolean);
+  }
+  return network.wss || [];
+};
+
 // ethers errors embed the request URL (and with it any key); keep the code, the HTTP
 // status and the RPC's own message.
 const describeError = (e) => {
@@ -85,6 +108,8 @@ const describeError = (e) => {
 
 let createProvider = (url) =>
   new ethers.providers.StaticJsonRpcProvider({ url, timeout: REQUEST_TIMEOUT_MS });
+// Tests swap this out; the options carry the shared socket's handshake timeout.
+let createSocket = (url, options) => new WebSocket(url, options);
 
 const watchers = [];
 
@@ -121,11 +146,12 @@ const handleStablecoinPayments = async (from, amount, network, stablecoin) => {
 
 const createWatcher = (network, paymentAddress) => {
   const urls = rpcUrlsFor(network);
+  const wssUrls = wssUrlsFor(network);
   const tokensByAddress = {};
   for (const stablecoin of network.stablecoins) {
     tokensByAddress[stablecoin.address.toLowerCase()] = stablecoin;
   }
-  return {
+  const w = {
     network,
     label: network.name,
     paymentAddress,
@@ -144,6 +170,9 @@ const createWatcher = (network, paymentAddress) => {
     range: MAX_LOG_RANGE,
     rangeCap: MAX_LOG_RANGE,
     processed: new Set(),
+    // Logs being handled right now, so the subscription and the poll can't both take one.
+    inFlight: new Set(),
+    wssUrls,
     lastErrorLogAt: 0,
     health: {
       ok: false,
@@ -158,8 +187,16 @@ const createWatcher = (network, paymentAddress) => {
       lastPaymentAt: null,
       latePayments: [],
       skippedRanges: [],
+      // The subscription socket's health, filled in by createSubscription.
+      subscription: null,
+      paymentsFirstSeenBy: { subscription: 0, poll: 0 },
     },
   };
+  if (wssUrls.length) {
+    w.socket = createSubscription(w);
+    w.health.subscription = w.socket.health;
+  }
+  return w;
 };
 
 const switchRpc = (w) => {
@@ -205,16 +242,35 @@ const skipTo = (w, newCursor, reason) => {
   );
 };
 
-async function handleLog(w, log) {
+// source is "subscription" (pushed as its block was made) or "poll".
+async function handleLog(w, log, source = "poll") {
   const key = `${log.transactionHash}:${log.logIndex}`;
-  if (log.removed || w.processed.has(key)) return;
+  if (log.removed || w.processed.has(key) || w.inFlight.has(key)) return;
   const stablecoin = w.tokensByAddress[String(log.address).toLowerCase()];
   if (!stablecoin) return;
-  // Normally a payment is seen within one poll of being made; after an outage it may
-  // be old. A failure here throws before the log counts as handled, so it is retried.
-  const block = await w.provider.send("eth_getBlockByNumber", [log.blockNumber, false]);
-  const paidAt = parseInt(block.timestamp, 16) * 1000;
+  w.inFlight.add(key);
+  try {
+    await handleNewLog(w, log, source, key, stablecoin);
+  } finally {
+    w.inFlight.delete(key);
+  }
+}
+
+async function handleNewLog(w, log, source, key, stablecoin) {
+  // A pushed payment is from the block just made. A polled one is normally seen within one
+  // poll of being made, but after an outage it may be old. A failure here throws before the
+  // log counts as handled, so it is retried.
+  let paidAt = Date.now();
+  if (source === "poll") {
+    const block = await w.provider.send("eth_getBlockByNumber", [log.blockNumber, false]);
+    paidAt = parseInt(block.timestamp, 16) * 1000;
+  }
   remember(w.processed, key);
+  w.health.paymentsFirstSeenBy[source]++;
+  const sub = w.health.subscription;
+  if (source === "poll" && sub && sub.connected && paidAt > sub.connectedSince + SUB_MISSED_GRACE_MS) {
+    w.socket.drop(`missed a payment the poll found (tx ${log.transactionHash})`);
+  }
   const from = ethers.utils.hexDataSlice(log.topics[1], 12);
   const amount = ethers.BigNumber.from(log.data);
   if (Date.now() - paidAt > LATE_PAYMENT_MS) {
@@ -366,6 +422,71 @@ async function runWatcher(w) {
   }
 }
 
+// One websocket per network with one eth_subscribe per token (Hyperliquid rejects a list of
+// token addresses); ready once every token is subscribed.
+function createSubscription(w) {
+  let pending = {};
+  let subscriptionIds = new Set();
+  let nextId = 1;
+  let head = null;
+  let headMovedAt = null;
+  const send = (conn, method, params, what) => {
+    pending[nextId] = what;
+    conn.send(JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }));
+  };
+  return createResilientSocket({
+    label: `EVM ${w.label}`,
+    urls: w.wssUrls,
+    createSocket: (url, options) => createSocket(url, options),
+    onOpen: (conn) => {
+      pending = {};
+      subscriptionIds = new Set();
+      head = null;
+      headMovedAt = null;
+      for (const address of w.tokenAddresses) {
+        send(conn, "eth_subscribe", ["logs", { address, topics: [TRANSFER_TOPIC, null, w.recipientTopic] }], "subscribe");
+      }
+    },
+    heartbeat: (conn) => {
+      if (headMovedAt && Date.now() - headMovedAt > SUB_STUCK_HEAD_MS) {
+        conn.drop(`head stuck at block ${head} for ${Math.round((Date.now() - headMovedAt) / 1000)}s`);
+      } else {
+        send(conn, "eth_blockNumber", [], "head");
+      }
+    },
+    onMessage: (conn, data) => {
+      const msg = JSON.parse(data.toString("utf-8"));
+      if (msg.method === "eth_subscription") {
+        const params = msg.params || {};
+        if (subscriptionIds.has(params.subscription) && params.result) {
+          handleLog(w, params.result, "subscription").catch((e) =>
+            console.error(`[EVM] ${w.label}: pushed payment failed (the poll will retry it):`, describeError(e)),
+          );
+        }
+        return;
+      }
+      const what = pending[msg.id];
+      delete pending[msg.id];
+      if (msg.error) {
+        conn.drop(`${what} refused: ${String(msg.error.message).slice(0, 120)}`);
+      } else if (what === "subscribe") {
+        subscriptionIds.add(msg.result);
+        if (subscriptionIds.size === w.tokenAddresses.length) conn.ready();
+      } else if (what === "head") {
+        const n = parseInt(msg.result, 16);
+        if (n !== head) {
+          head = n;
+          headMovedAt = Date.now();
+        }
+      }
+    },
+  });
+}
+
+function runSubscription(w) {
+  w.socket.start();
+}
+
 const startEvmListener = () => {
   console.log("[EVM] Starting EVM payment listener");
 
@@ -385,6 +506,9 @@ const startEvmListener = () => {
       runWatcher(w).catch((e) =>
         console.error(`[EVM] ${w.label}: watcher stopped:`, e),
       );
+      if (w.socket) {
+        runSubscription(w);
+      }
     });
 };
 
@@ -411,9 +535,14 @@ module.exports = {
     pollOnce,
     tick,
     describeError,
+    runSubscription,
     HEAD_LAG_BLOCKS,
+    SUB_STUCK_HEAD_MS,
     setProviderFactory: (f) => {
       createProvider = f;
+    },
+    setSocketFactory: (f) => {
+      createSocket = f;
     },
   },
 };
