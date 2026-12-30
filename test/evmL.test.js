@@ -51,6 +51,8 @@ const fakeChain = (opts = {}) => {
     archivedBelowDepth: null,
     requireAddress: false,
     blockTime: null,
+    rateLimitLogs: false,
+    rangeMessage: null,
     ...opts,
   };
   chain.provider = {
@@ -78,6 +80,13 @@ const fakeChain = (opts = {}) => {
           e.body = JSON.stringify({ error: { code: -32602, message: "Invalid params" } });
           throw e;
         }
+        if (chain.rateLimitLogs) {
+          // What rpc.hyperliquid.xyz answered every eth_getLogs with on 2026-12-10.
+          const e = new Error("processing response error");
+          e.code = "SERVER_ERROR";
+          e.body = JSON.stringify({ error: { code: -32005, message: "rate limited" } });
+          throw e;
+        }
         const from = parseInt(f.fromBlock, 16);
         const to = parseInt(f.toBlock, 16);
         if (chain.archivedBelowDepth !== null && from < chain.head - chain.archivedBelowDepth) {
@@ -89,7 +98,9 @@ const fakeChain = (opts = {}) => {
         if (to - from + 1 > chain.maxRange) {
           const e = new Error("processing response error");
           e.code = "SERVER_ERROR";
-          e.body = JSON.stringify({ error: { code: -32602, message: `query exceeds max block range ${chain.maxRange}` } });
+          e.body = chain.rangeMessage
+            ? JSON.stringify({ error: { code: 35, message: chain.rangeMessage } })
+            : JSON.stringify({ error: { code: -32602, message: `query exceeds max block range ${chain.maxRange}` } });
           throw e;
         }
         return chain.logs.filter((l) => {
@@ -193,6 +204,44 @@ test("an RPC block-range cap shrinks the query instead of failing the poll", asy
   assert.strictEqual(w.cursor, 1600 - LAG);
   assert.strictEqual(w.health.consecutiveFailures, 0);
   assert.ok(w.rangeCap <= 100, `rangeCap ${w.rangeCap}`);
+  assert.deepStrictEqual(calls.dispensed, [{ pin: 516, currency: "USDC" }]);
+});
+
+test("dRPC's free-plan cap ('ranges over 100 blocks are not supported') shrinks the query; it is not taken for a rate limit", async () => {
+  const a = fakeChain({ head: 1000, maxRange: 100, rangeMessage: "ranges over 100 blocks are not supported on free plan" });
+  const w = setup({ "https://rpc-a.example/v2/SECRETKEY123": a.provider });
+  await _test.tick(w);
+  a.head = 1300;
+  a.logs.push(transfer(USDC, 1250, 1_000_001));
+  for (let i = 0; i < 5 && w.cursor < a.head - LAG; i++) await _test.tick(w);
+  assert.strictEqual(w.cursor, 1300 - LAG);
+  assert.strictEqual(w.health.consecutiveFailures, 0);
+  assert.ok(w.rangeCap <= 100, `rangeCap ${w.rangeCap}`);
+  assert.deepStrictEqual(calls.dispensed, [{ pin: 516, currency: "USDC" }]);
+});
+
+test("a rate-limited RPC fails the poll at once instead of retrying smaller ranges, and the backup takes over (Hyperliquid, 2026-12-10)", async () => {
+  const a = fakeChain({ head: 1000 });
+  const b = fakeChain({ head: 1000 });
+  const w = setup({ "https://rpc-a.example/v2/SECRETKEY123": a.provider, "https://rpc-b.example": b.provider });
+  await _test.tick(w);
+  a.head = 1010;
+  b.head = 1010;
+  a.rateLimitLogs = true;
+  const rangeBefore = w.range;
+  const filtersBefore = a.filters.length;
+  let delay = await _test.tick(w);
+  assert.strictEqual(w.health.ok, false);
+  assert.strictEqual(a.filters.length, filtersBefore + 1, "one eth_getLogs, not a shrinking series");
+  assert.strictEqual(w.range, rangeBefore, "the range is left alone");
+  assert.match(w.health.lastPollError.message, /rate limited/);
+  delay = await _test.tick(w, delay);
+  assert.strictEqual(w.health.rpcHost, "rpc-b.example");
+  assert.strictEqual(a.filters.length, filtersBefore + 2);
+  // Paid while the first choice was refusing: the backup finds it.
+  b.logs.push(transfer(USDC, 1005, 1_000_001));
+  await _test.tick(w, delay);
+  assert.strictEqual(w.health.ok, true);
   assert.deepStrictEqual(calls.dispensed, [{ pin: 516, currency: "USDC" }]);
 });
 
@@ -327,6 +376,84 @@ test("an RPC that insists on a token address (publicnode) gets one query per tok
   assert.deepStrictEqual(calls.dispensed, [{ pin: 524, currency: "USDT" }]);
 });
 
+
+// Puts a watcher on its backup (rpc-b) the way an outage of rpc-a does.
+const failOverToB = async (w, a) => {
+  await _test.tick(w);
+  a.fail = keyed401();
+  await _test.tick(w);
+  await _test.tick(w);
+  assert.strictEqual(w.health.rpcHost, "rpc-b.example");
+  await _test.tick(w); // a good poll on the backup
+  assert.strictEqual(w.health.consecutiveFailures, 0);
+};
+
+test("a backup RPC hands back to the first choice once that works again (2026-11-28 outage left three chains on dRPC)", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const a = fakeChain({ head: 1000 });
+  const b = fakeChain({ head: 1000 });
+  const w = setup({ "https://rpc-a.example/v2/SECRETKEY123": a.provider, "https://rpc-b.example": b.provider });
+  await failOverToB(w, a);
+  const leftAt = w.health.onBackupSince;
+  assert.ok(leftAt, "onBackupSince set when the poll leaves the first choice");
+  a.fail = null;
+  // Not yet: the first choice is only retried every FIRST_CHOICE_RETRY_MS.
+  t.mock.timers.tick(_test.FIRST_CHOICE_RETRY_MS - 1000);
+  const before = a.requests.length;
+  await _test.tick(w);
+  assert.strictEqual(a.requests.length, before);
+  assert.strictEqual(w.health.rpcHost, "rpc-b.example");
+  t.mock.timers.tick(1000);
+  a.head = 1020;
+  b.head = 1020;
+  a.logs.push(transfer(USDC, 1015, 1_000_001));
+  await _test.tick(w);
+  assert.strictEqual(w.health.rpcHost, "rpc-a.example");
+  assert.strictEqual(w.health.onBackupSince, null);
+  assert.strictEqual(w.health.ok, true);
+  assert.strictEqual(w.health.rpcSwitches, 1, "a planned return isn't counted as a failure switch");
+  assert.deepStrictEqual(calls.dispensed, [{ pin: 516, currency: "USDC" }]);
+});
+
+test("a first choice that is still down costs one request, not a failed poll", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const a = fakeChain({ head: 1000 });
+  const b = fakeChain({ head: 1000 });
+  const w = setup({ "https://rpc-a.example/v2/SECRETKEY123": a.provider, "https://rpc-b.example": b.provider });
+  await failOverToB(w, a);
+  const leftAt = w.health.onBackupSince;
+  t.mock.timers.tick(_test.FIRST_CHOICE_RETRY_MS);
+  const aBefore = a.requests.length;
+  const bBefore = b.requests.length;
+  b.head = 1010;
+  b.logs.push(transfer(USDC, 1005, 1_000_001));
+  const delay = await _test.tick(w);
+  assert.strictEqual(a.requests.length, aBefore + 1, "one request to the first choice");
+  assert.ok(b.requests.length > bBefore, "the backup still polled this round");
+  assert.strictEqual(w.health.rpcHost, "rpc-b.example");
+  assert.strictEqual(w.health.ok, true);
+  assert.strictEqual(w.health.consecutiveFailures, 0);
+  assert.strictEqual(w.health.lastPollError, null);
+  assert.strictEqual(w.health.onBackupSince, leftAt, "still counts from when it first left");
+  assert.strictEqual(delay, 15000, "normal poll interval, no backoff");
+  assert.deepStrictEqual(calls.dispensed, [{ pin: 516, currency: "USDC" }], "payments on the backup still dispense");
+  // And it waits another FIRST_CHOICE_RETRY_MS before asking again.
+  await _test.tick(w);
+  assert.strictEqual(a.requests.length, aBefore + 1);
+});
+
+test("a watcher on its first choice never makes extra requests", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const a = fakeChain({ head: 1000 });
+  const b = fakeChain({ head: 1000 });
+  const w = setup({ "https://rpc-a.example/v2/SECRETKEY123": a.provider, "https://rpc-b.example": b.provider });
+  await _test.tick(w);
+  t.mock.timers.tick(_test.FIRST_CHOICE_RETRY_MS * 3);
+  await _test.tick(w);
+  assert.strictEqual(b.requests.length, 0);
+  assert.strictEqual(a.requests.length, 2, "one eth_blockNumber per poll, nothing extra");
+  assert.strictEqual(w.health.onBackupSince, null);
+});
 
 // ---------------------------------------------------------------- websocket subscription
 const { EventEmitter } = require("node:events");
@@ -517,7 +644,7 @@ test("a refused subscription moves to the next RPC and backs off", (t) => {
   const ask = first.sent.find((m) => m.method === "eth_subscribe");
   message(first, { id: ask.id, error: { code: -32601, message: "Method not found" } });
   assert.strictEqual(first.terminated, true);
-  assert.match(w.health.subscription.lastError.message, /subscribe refused: Method not found/);
+  assert.match(w.health.subscription.lastError.message, /subscribe USDC refused: Method not found/);
   first.emit("close");
   t.mock.timers.tick(5 * 1000);
   assert.strictEqual(sockets[1].url, WSS_B);
@@ -530,6 +657,31 @@ test("a refused subscription moves to the next RPC and backs off", (t) => {
   assert.strictEqual(sockets[2].url, WSS_A);
   assert.strictEqual(w.health.subscription.reconnects, 2);
   assert.match(w.health.subscription.lastError.message, /405/);
+});
+
+test("a connection that lasted on the backup RPC reconnects to the first choice when it closes", (t) => {
+  const w = setupSubscription(t);
+  const first = sockets[0];
+  first.emit("open");
+  const ask = first.sent.find((m) => m.method === "eth_subscribe");
+  message(first, { id: ask.id, error: { code: -32005, message: "rate limited" } });
+  first.emit("close");
+  t.mock.timers.tick(5 * 1000);
+  const backup = sockets[1];
+  assert.strictEqual(backup.url, WSS_B);
+  openAndSubscribe(backup);
+  assert.strictEqual(w.health.subscription.connected, true);
+  assert.strictEqual(w.health.subscription.host, "ws-b.example");
+  assert.strictEqual(w.health.subscription.firstChoiceHost, "ws-a.example");
+  // Lasts past stableMs (60 s, inside the 75 s silence limit), then the server closes it.
+  t.mock.timers.tick(61 * 1000);
+  assert.strictEqual(backup.terminated, false);
+  backup.emit("close", 1006, Buffer.alloc(0));
+  t.mock.timers.tick(5 * 1000);
+  assert.strictEqual(sockets.length, 3, "reconnects after the reset 5 s backoff");
+  assert.strictEqual(sockets[2].url, WSS_A, "back to the first choice");
+  openAndSubscribe(sockets[2]);
+  assert.strictEqual(w.health.subscription.host, "ws-a.example");
 });
 
 test("the poll finding a payment the subscription never pushed drops the subscription", async (t) => {
@@ -546,4 +698,61 @@ test("the poll finding a payment the subscription never pushed drops the subscri
   assert.deepStrictEqual(w.health.paymentsFirstSeenBy, { subscription: 0, poll: 1 });
   assert.strictEqual(sock.terminated, true);
   assert.match(w.health.subscription.lastError.message, /missed a payment the poll found/);
+});
+
+const READY_MS = require("../src/resilient-socket").DEFAULTS.readyTimeoutMs;
+
+test("a half-confirmed subscription is dropped, names the missing token, and the next RPC gets a turn", (t) => {
+  const w = setupSubscription(t);
+  const first = sockets[0];
+  first.emit("open");
+  const asks = first.sent.filter((m) => m.method === "eth_subscribe");
+  reply(first, asks[0].id, "0xsub1"); // USDC confirmed; USDT never answered (2026-11-17 Arbitrum)
+  t.mock.timers.tick(READY_MS - 1);
+  assert.strictEqual(first.terminated, false);
+  assert.strictEqual(w.health.subscription.connected, false);
+  t.mock.timers.tick(1);
+  assert.strictEqual(first.terminated, true);
+  assert.match(
+    w.health.subscription.lastError.message,
+    /^not ready 30s after opening: 1 of 2 subscriptions confirmed, no reply for USDT$/,
+  );
+  first.emit("close", 1006, Buffer.alloc(0));
+  assert.match(w.health.subscription.lastError.message, /no reply for USDT$/, "the drop's reason, not the close code");
+  t.mock.timers.tick(5 * 1000);
+  assert.strictEqual(sockets[1].url, WSS_B, "it never got ready, so the other RPC is tried");
+  openAndSubscribe(sockets[1]);
+  assert.strictEqual(w.health.subscription.connected, true);
+});
+
+test("a server that hands out the same subscription id twice still gets ready", (t) => {
+  const w = setupSubscription(t);
+  const sock = sockets[0];
+  sock.emit("open");
+  for (const m of sock.sent.filter((s) => s.method === "eth_subscribe")) reply(sock, m.id, "0xsame");
+  assert.strictEqual(w.health.subscription.connected, true);
+  t.mock.timers.tick(READY_MS);
+  assert.strictEqual(sock.terminated, false);
+});
+
+test("an error reply that matches no request is named as such", (t) => {
+  const w = setupSubscription(t);
+  const sock = sockets[0];
+  openAndSubscribe(sock);
+  message(sock, { id: null, error: { code: -32603, message: "Internal error" } });
+  assert.strictEqual(sock.terminated, true);
+  assert.strictEqual(
+    w.health.subscription.lastError.message,
+    "server error not tied to a request we sent (id null): Internal error",
+  );
+});
+
+test("a subscribe answered without an id is treated as refused", (t) => {
+  const w = setupSubscription(t);
+  const sock = sockets[0];
+  sock.emit("open");
+  const ask = sock.sent.find((m) => m.method === "eth_subscribe");
+  reply(sock, ask.id, null);
+  assert.strictEqual(sock.terminated, true);
+  assert.match(w.health.subscription.lastError.message, /subscribe USDC answered without a subscription id/);
 });

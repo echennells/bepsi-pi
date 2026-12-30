@@ -16,6 +16,10 @@ const MAX_BACKOFF_MS = 2 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 20 * 1000;
 // Move to the next RPC in the list after this many failed polls in a row.
 const FAILURES_BEFORE_SWITCH = 2;
+// While on a backup RPC, try the first choice (the network's `rpc`) again this often. After
+// the 2026-11-28 internet outage Polygon, Base and Arbitrum stayed on their last backup,
+// dRPC, for good, and dRPC's free tier is what the Hyperliquid subscription relies on.
+const FIRST_CHOICE_RETRY_MS = 10 * 60 * 1000;
 // Blocks per eth_getLogs call. Public RPCs cap the range (Citrea at 1000), so it shrinks
 // when one refuses and only grows back up to half the size that failed.
 const MAX_LOG_RANGE = 2000;
@@ -89,6 +93,11 @@ const wssUrlsFor = (network) => {
   }
   return network.wss || [];
 };
+
+// A rate limit is not a block-range cap: retrying in smaller ranges only adds requests to an
+// RPC that is already refusing us (on 2026-12-10 rpc.hyperliquid.xyz took ~6 s to refuse each
+// of the five shrinking eth_getLogs every poll). Fail the poll instead, so the backup takes over.
+const isRateLimited = (message) => /rate.?limit|too many requests|HTTP 429/i.test(message);
 
 // ethers errors embed the request URL (and with it any key); keep the code, the HTTP
 // status and the RPC's own message.
@@ -175,9 +184,12 @@ const createWatcher = (network, paymentAddress) => {
     inFlight: new Set(),
     wssUrls,
     lastErrorLogAt: 0,
+    lastFirstChoiceTryAt: 0,
     health: {
       ok: false,
       rpcHost: hostOf(urls[0]),
+      // When the poll left the first-choice RPC; null while on it.
+      onBackupSince: null,
       lastPollAt: null,
       lastPollError: null,
       consecutiveFailures: 0,
@@ -200,16 +212,52 @@ const createWatcher = (network, paymentAddress) => {
   return w;
 };
 
-const switchRpc = (w) => {
-  w.urlIndex = (w.urlIndex + 1) % w.urls.length;
-  w.provider = createProvider(w.urls[w.urlIndex]);
+const useRpc = (w, index) => {
+  if (index !== 0 && w.urlIndex === 0) {
+    w.health.onBackupSince = Date.now();
+    w.lastFirstChoiceTryAt = Date.now();
+  } else if (index === 0) {
+    w.health.onBackupSince = null;
+  }
+  w.urlIndex = index;
+  w.provider = createProvider(w.urls[index]);
   w.range = MAX_LOG_RANGE;
   w.rangeCap = MAX_LOG_RANGE;
   w.perToken = false;
+  w.health.rpcHost = hostOf(w.urls[index]);
+};
+
+const switchRpc = (w) => {
+  useRpc(w, (w.urlIndex + 1) % w.urls.length);
   w.health.rpcSwitches++;
-  w.health.rpcHost = hostOf(w.urls[w.urlIndex]);
   console.error(`[EVM] ${w.label}: switching to ${w.health.rpcHost}`);
 };
+
+// On a working backup, every FIRST_CHOICE_RETRY_MS: run one poll on the first-choice RPC.
+// If it works, stay there; if not, go straight back to the backup, which then polls as
+// usual, so a first choice that is still down costs one failed request, not a failed poll.
+async function tryFirstChoice(w) {
+  if (w.urlIndex === 0 || w.health.consecutiveFailures > 0) return false;
+  if (Date.now() - w.lastFirstChoiceTryAt < FIRST_CHOICE_RETRY_MS) return false;
+  w.lastFirstChoiceTryAt = Date.now();
+  const backup = w.urlIndex;
+  const backupHost = w.health.rpcHost;
+  const leftAt = w.health.onBackupSince;
+  const awayMin = Math.round((Date.now() - leftAt) / 60000);
+  useRpc(w, 0);
+  try {
+    await pollOnce(w);
+    console.log(`[EVM] ${w.label}: back on ${w.health.rpcHost} (first choice) after ${awayMin} min on ${backupHost}`);
+    return true;
+  } catch (e) {
+    const firstHost = w.health.rpcHost;
+    useRpc(w, backup);
+    w.health.onBackupSince = leftAt;
+    w.lastFirstChoiceTryAt = Date.now();
+    console.log(`[EVM] ${w.label}: first choice ${firstHost} still failing (${describeError(e)}), staying on ${backupHost}`);
+    return false;
+  }
+}
 
 const remember = (map, key, value) => {
   map.set(key, value);
@@ -369,6 +417,7 @@ async function pollOnce(w) {
         }
         throw e;
       }
+      if (isRateLimited(describeError(e))) throw e;
       // Most often the RPC's block-range cap: retry the same blocks in smaller steps.
       if (w.range > MIN_LOG_RANGE) {
         w.rangeCap = Math.max(MIN_LOG_RANGE, Math.floor(w.range / 2));
@@ -403,7 +452,7 @@ async function pollOnce(w) {
 async function tick(w, delayMs = POLL_INTERVAL_MS) {
   const { health } = w;
   try {
-    await pollOnce(w);
+    if (!(await tryFirstChoice(w))) await pollOnce(w);
     if (health.consecutiveFailures > 0) {
       console.log(
         `[EVM] ${w.label}: polling again via ${health.rpcHost} after ${health.consecutiveFailures} failed polls`,
@@ -441,17 +490,27 @@ async function runWatcher(w) {
 }
 
 // One websocket per network with one eth_subscribe per token (Hyperliquid rejects a list of
-// token addresses); ready once every token is subscribed.
+// token addresses); ready once every token's subscription is confirmed. The shared socket
+// drops a connection that isn't ready 30 s after opening, and the log names the tokens
+// still unconfirmed (on 2026-11-17 publicnode confirmed only one of Arbitrum's two and the
+// socket sat half subscribed for hours).
 function createSubscription(w) {
+  const symbolOf = (address) => w.tokensByAddress[address].symbol;
+  // Request id -> { kind: "subscribe", address } or { kind: "head" }.
   let pending = {};
+  // Ids the server gave our subscriptions (pushes carry them); tokens whose subscribe was
+  // answered. Counted per token, so a server that hands out one id twice still gets ready.
   let subscriptionIds = new Set();
+  let confirmed = new Set();
   let nextId = 1;
   let head = null;
   let headMovedAt = null;
-  const send = (conn, method, params, what) => {
-    pending[nextId] = what;
+  const send = (conn, method, params, request) => {
+    pending[nextId] = request;
     conn.send(JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }));
   };
+  const describeRequest = (request) =>
+    request.kind === "subscribe" ? `subscribe ${symbolOf(request.address)}` : request.kind;
   return createResilientSocket({
     label: `EVM ${w.label}`,
     urls: w.wssUrls,
@@ -459,17 +518,25 @@ function createSubscription(w) {
     onOpen: (conn) => {
       pending = {};
       subscriptionIds = new Set();
+      confirmed = new Set();
       head = null;
       headMovedAt = null;
       for (const address of w.tokenAddresses) {
-        send(conn, "eth_subscribe", ["logs", { address, topics: [TRANSFER_TOPIC, null, w.recipientTopic] }], "subscribe");
+        send(conn, "eth_subscribe", ["logs", { address, topics: [TRANSFER_TOPIC, null, w.recipientTopic] }], {
+          kind: "subscribe",
+          address,
+        });
       }
+    },
+    notReadyDetail: () => {
+      const missing = w.tokenAddresses.filter((address) => !confirmed.has(address)).map(symbolOf);
+      return `${confirmed.size} of ${w.tokenAddresses.length} subscriptions confirmed, no reply for ${missing.join(", ")}`;
     },
     heartbeat: (conn) => {
       if (headMovedAt && Date.now() - headMovedAt > SUB_STUCK_HEAD_MS) {
         conn.drop(`head stuck at block ${head} for ${Math.round((Date.now() - headMovedAt) / 1000)}s`);
       } else {
-        send(conn, "eth_blockNumber", [], "head");
+        send(conn, "eth_blockNumber", [], { kind: "head" });
       }
     },
     onMessage: (conn, data) => {
@@ -483,14 +550,26 @@ function createSubscription(w) {
         }
         return;
       }
-      const what = pending[msg.id];
+      const request = pending[msg.id];
       delete pending[msg.id];
       if (msg.error) {
-        conn.drop(`${what} refused: ${String(msg.error.message).slice(0, 120)}`);
-      } else if (what === "subscribe") {
+        const said = String(msg.error.message).slice(0, 120);
+        conn.drop(
+          request
+            ? `${describeRequest(request)} refused: ${said}`
+            : `server error not tied to a request we sent (id ${JSON.stringify(msg.id ?? null)}): ${said}`,
+        );
+      } else if (!request) {
+        // A reply to nothing we have open (e.g. from before a reconnect): nothing to do.
+      } else if (request.kind === "subscribe") {
+        if (!msg.result) {
+          conn.drop(`${describeRequest(request)} answered without a subscription id`);
+          return;
+        }
         subscriptionIds.add(msg.result);
-        if (subscriptionIds.size === w.tokenAddresses.length) conn.ready();
-      } else if (what === "head") {
+        confirmed.add(request.address);
+        if (confirmed.size === w.tokenAddresses.length) conn.ready();
+      } else if (request.kind === "head") {
         const n = parseInt(msg.result, 16);
         if (n !== head) {
           head = n;
@@ -556,6 +635,7 @@ module.exports = {
     runSubscription,
     HEAD_LAG_BLOCKS,
     SUB_STUCK_HEAD_MS,
+    FIRST_CHOICE_RETRY_MS,
     setProviderFactory: (f) => {
       createProvider = f;
     },

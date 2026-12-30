@@ -187,3 +187,56 @@ test("stop() closes the connection for good", (t) => {
   t.mock.timers.tick(10 * 60 * 1000);
   assert.strictEqual(FakeSocket.all.length, 1, "no reconnect");
 });
+
+test("a connection that opens but never gets ready is dropped and retried", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  const logs = captureLogs(t);
+  FakeSocket.all = [];
+  const conn = createResilientSocket({
+    label: "Test",
+    urls: ["wss://a.example/x"],
+    createSocket: (url) => new FakeSocket(url),
+    onOpen: () => {}, // the protocol never confirms
+    notReadyDetail: () => "waiting on B",
+  });
+  t.after(() => conn.stop());
+  conn.start();
+  const first = FakeSocket.all[0];
+  first.emit("open");
+  t.mock.timers.tick(30 * 1000 - 1);
+  assert.strictEqual(first.terminated, false);
+  t.mock.timers.tick(1);
+  assert.strictEqual(first.terminated, true, "the heartbeat alone would have kept it");
+  assert.strictEqual(conn.health.lastError.message, "not ready 30s after opening: waiting on B");
+  first.emit("close", 1006, Buffer.alloc(0));
+  const all = logs.join("\n");
+  assert.match(all, /\[Test\] dropping the connection to a\.example: not ready 30s after opening: waiting on B/);
+  assert.match(all, /connection to a\.example closed \(not ready 30s after opening: waiting on B\), retrying via a\.example in 5s/);
+  t.mock.timers.tick(5 * 1000);
+  const second = FakeSocket.all[1];
+  second.emit("open");
+  t.mock.timers.tick(2 * 1000);
+  conn.ready();
+  assert.strictEqual(conn.health.connected, true);
+  assert.ok(logs.some((l) => l === "[Test] connected via a.example (was down 37s, 2 attempts)"), logs.join("\n"));
+  t.mock.timers.tick(60 * 1000);
+  assert.strictEqual(second.terminated, false, "ready in time, so the timer doesn't fire");
+});
+
+test("a close by the server names its close code and keeps it as the reason", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: Date.now() });
+  const logs = captureLogs(t);
+  FakeSocket.all = [];
+  const conn = createResilientSocket({ label: "Test", urls: ["wss://a.example/x"], createSocket: (url) => new FakeSocket(url) });
+  t.after(() => conn.stop());
+  conn.start();
+  FakeSocket.all[0].emit("open");
+  t.mock.timers.tick(61 * 1000);
+  FakeSocket.all[0].emit("close", 1001, Buffer.from("going away, see wss://a.example/secret"));
+  assert.strictEqual(conn.health.lastError.message, "by the server, code 1001: going away, see <url>");
+  assert.ok(logs.some((l) => l.includes("connection to a.example closed (by the server, code 1001: going away, see <url>)")));
+  t.mock.timers.tick(5 * 1000);
+  FakeSocket.all[1].emit("open");
+  FakeSocket.all[1].emit("close"); // no code at all
+  assert.strictEqual(conn.health.lastError.message, "by the server");
+});

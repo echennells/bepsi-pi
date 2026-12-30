@@ -108,6 +108,24 @@ const DISCONNECT_WARN_MS = 15 * 60 * 1000; // 15 minutes
 // A pin only detects payments after its own first balance scan, so a pin that
 // loads late never mistakes funds that arrived while it was unwatched for a new payment.
 const baselinedPins = new Set();
+const baselinedAt = new Map(); // pin → when it started detecting
+
+// Spark transfer ids are UUIDv7, so they carry the time the transfer was sent (ms); null for
+// anything else. A transfer claimed now but sent before its pin was watched is not a new
+// payment: on 2026-11-17 the SDK upgrade claimed 8 Lightning sales from 11-09..11-13 that had
+// been dispensed when paid (SDK 0.6.4 couldn't claim), and each claim fires transfer:claimed.
+const transferSentAt = (transferId) => {
+  const m = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-/i.exec(String(transferId));
+  return m ? parseInt(m[1] + m[2], 16) : null;
+};
+
+// Sats the wallet can spend now. SDK 0.7+ reports satsBalance {available, owned, incoming};
+// `balance` is the deprecated alias of available (and all that SDK 0.6 has).
+const spendableSats = (b) => Number(b?.satsBalance?.available ?? b?.balance ?? 0);
+
+// Sats sent to a pin's wallet but not claimed yet, and since when (for /health and the
+// watchdog: claims failed silently for 8 days in November 2026).
+const unclaimedSats = new Map(); // pin → { sats, since }
 
 // Pins that failed to load at startup are retried with backoff until they load.
 const failedPins = new Map(); // pin → { attempts, nextRetryAt, lastError }
@@ -128,6 +146,34 @@ const POLL_INTERVAL_MS = parseInt(process.env.SPARK_POLL_INTERVAL_MS || "5000");
 const PIN_RETRY_BASE_MS = parseInt(process.env.SPARK_PIN_RETRY_BASE_MS || "60000");
 const PIN_RETRY_MAX_MS = parseInt(process.env.SPARK_PIN_RETRY_MAX_MS || "600000");
 const SWEEP_INTERVAL_MS = parseInt(process.env.SPARK_SWEEP_INTERVAL_MS || "600000");
+
+// A loaded pin whose wallet stops answering gets a fresh wallet. The SDK can close a wallet's
+// connection for good (after failed logins during an internet outage it reports "Channel has
+// been shut down"), and reusing that wallet fails every poll until the app restarts.
+const DEAD_CHANNEL_RE = /channel has been shut down/i;
+const WALLET_REBUILD_AFTER_FAILURES = parseInt(process.env.SPARK_WALLET_REBUILD_AFTER_FAILURES || "12");
+const WALLET_REBUILD_BASE_MS = parseInt(process.env.SPARK_WALLET_REBUILD_BASE_MS || "30000");
+const pinPollFailures = new Map(); // pin → consecutive failed polls
+const walletRebuilds = new Map(); // pin → { attempts, nextAt, reason } until the pin answers again
+let walletRebuildCount = 0;
+let lastWalletRebuild = null;
+
+// Lightning: each purchase gets an invoice from the drink's own pin wallet, so the sats land there
+// and are swept to the treasury like any Spark payment. A payment is confirmed by polling the
+// invoice's receive request, the same way vendd does it on spiro.
+const LN_INVOICE_TTL_S = parseInt(process.env.SPARK_LIGHTNING_INVOICE_TTL_S || "600");
+const LN_POLL_MS = parseInt(process.env.SPARK_LIGHTNING_POLL_MS || "3000");
+const LN_GRACE_MS = 2 * 60 * 1000; // keep checking a little past expiry: a payment can land at the last second
+const LN_PAID_STATUSES = new Set([
+  "LIGHTNING_PAYMENT_RECEIVED",
+  "PAYMENT_PREIMAGE_RECOVERED",
+  "TRANSFER_CREATED",
+  "TRANSFER_COMPLETED",
+]);
+const lightningInvoices = new Map(); // receive request id → { id, pinNo, amountSats, createdAt, expiresAt, status }
+const lightningOpenUntil = new Map(); // pin → until when the sats event path leaves that pin to the invoice check
+const lightningStats = { created: 0, paid: 0, expired: 0, lastPaidAt: null, lastError: null };
+let lightningCheckInProgress = false;
 
 const recordDetection = (pinNo) => {
   detectedSinceSweep.set(pinNo, (detectedSinceSweep.get(pinNo) || 0) + 1);
@@ -154,7 +200,9 @@ const getWalletForProduct = async (pinNo) => {
     });
 
     pinWallets.set(pinNo, wallet);
-    console.log(`[Spark] Initialized wallet for pin ${pinNo}: ${wallet.sparkAddress}`);
+    // SDK 0.8+ keeps sparkAddress private; getSparkAddress() is the public way.
+    const walletAddress = typeof wallet.getSparkAddress === "function" ? await wallet.getSparkAddress() : wallet.sparkAddress;
+    console.log(`[Spark] Initialized wallet for pin ${pinNo}: ${walletAddress}`);
 
     setupEventEmitterForPin(pinNo, wallet);
 
@@ -162,6 +210,38 @@ const getWalletForProduct = async (pinNo) => {
   } catch (error) {
     console.error(`Failed to create Spark wallet for pin ${pinNo}:`, error.message);
     throw error;
+  }
+};
+
+// Throw away a pin's wallet so the next poll builds a fresh one. Balances and baselines are
+// kept, so a token payment that arrived while the wallet was dead is caught on the first good poll.
+const dropPinWallet = async (pinNo, reason) => {
+  const wallet = pinWallets.get(pinNo);
+  pinWallets.delete(pinNo);
+  pinPollFailures.delete(pinNo);
+  streamDisconnectedAt.delete(pinNo);
+
+  // First rebuild straight away, then back off: during an outage a new wallet can't log in either.
+  const attempts = (walletRebuilds.get(pinNo)?.attempts || 0) + 1;
+  const delay = attempts === 1 ? 0 : Math.min(WALLET_REBUILD_BASE_MS * Math.pow(2, attempts - 2), PIN_RETRY_MAX_MS);
+  walletRebuilds.set(pinNo, { attempts, nextAt: Date.now() + delay, reason });
+  walletRebuildCount++;
+  lastWalletRebuild = { at: Date.now(), pin: pinNo, reason };
+  console.error(`[Spark] 🔄 Rebuilding wallet for pin ${pinNo} (attempt ${attempts}${delay ? `, in ${Math.round(delay / 1000)}s` : ""}): ${reason}`);
+
+  if (wallet) {
+    wallet.removeAllListeners?.();
+    // cleanup() since SDK 0.8.1; cleanupConnections() is its deprecated alias (and SDK 0.6's name).
+    const close = typeof wallet.cleanup === "function" ? () => wallet.cleanup()
+      : typeof wallet.cleanupConnections === "function" ? () => wallet.cleanupConnections() : null;
+    if (close) {
+      let timer;
+      await Promise.race([
+        Promise.resolve().then(close).catch(() => {}),
+        new Promise((resolve) => { timer = setTimeout(resolve, 10000); }),
+      ]);
+      clearTimeout(timer);
+    }
   }
 };
 
@@ -174,11 +254,25 @@ const setupEventEmitterForPin = (pinNo, wallet) => {
     if (!baselinedPins.has(pinNo)) {
       return;
     }
+    const sentAt = transferSentAt(transferId);
+    if (sentAt !== null && sentAt < baselinedAt.get(pinNo)) {
+      console.log(
+        `[Spark] Claimed transfer ${transferId} for pin ${pinNo}, sent ${new Date(sentAt).toISOString()} ` +
+          `before this pin was watched: not dispensing (a Lightning sale was dispensed when it was paid; ` +
+          `anything else shows up as an UNMATCHED SWEEP)`,
+      );
+      return;
+    }
+    // While this pin has a Lightning invoice open, its invoice check confirms the payment;
+    // counting the same sats here as well would dispense twice.
+    if (Date.now() < (lightningOpenUntil.get(pinNo) || 0)) {
+      return;
+    }
 
     try {
       const currentSatsNum = updatedBalance != null
         ? Number(updatedBalance)
-        : Number((await wallet.getBalance()).balance);
+        : spendableSats(await wallet.getBalance());
       const previousSats = previousSatsBalances.get(pinNo) || 0;
       const paymentRequest = pinPaymentAddresses.get(pinNo);
 
@@ -238,12 +332,25 @@ const checkForTokenPayments = async () => {
     let roundError = null;
 
     for (const [pinNo, paymentRequest] of pinPaymentAddresses) {
+      const rebuild = walletRebuilds.get(pinNo);
+      if (rebuild && !pinWallets.has(pinNo) && Date.now() < rebuild.nextAt) {
+        roundError = roundError || new Error(`pin ${pinNo} wallet rebuild pending (${rebuild.reason})`);
+        continue;
+      }
+
       try {
         const wallet = await getWalletForProduct(pinNo);
         const currentBalance = await wallet.getBalance();
-        const currentSatsNum = Number(currentBalance.balance);
+        const currentSatsNum = spendableSats(currentBalance);
 
         previousSatsBalances.set(pinNo, currentSatsNum);
+
+        const incomingSats = Number(currentBalance.satsBalance?.incoming ?? 0);
+        if (incomingSats > 0) {
+          unclaimedSats.set(pinNo, { sats: incomingSats, since: unclaimedSats.get(pinNo)?.since ?? Date.now() });
+        } else {
+          unclaimedSats.delete(pinNo);
+        }
 
         for (const [tokenKey, tokenConfig] of Object.entries(SUPPORTED_TOKENS)) {
           try {
@@ -304,12 +411,29 @@ const checkForTokenPayments = async () => {
 
         if (!baselinedPins.has(pinNo)) {
           baselinedPins.add(pinNo);
+          baselinedAt.set(pinNo, Date.now());
           console.log(`[Spark] Pin ${pinNo} baseline recorded, now detecting payments`);
+        }
+
+        pinPollFailures.delete(pinNo);
+        if (rebuild) {
+          walletRebuilds.delete(pinNo);
+          console.log(`[Spark] ✅ Pin ${pinNo} answering again on a new wallet (after ${rebuild.attempts} rebuild attempt(s))`);
         }
       } catch (pinError) {
         // One unreachable pin must not stop the other pins from being checked.
         roundError = pinError;
         console.error(`[Spark] Error checking payments for pin ${pinNo}:`, pinError.message);
+
+        const failures = (pinPollFailures.get(pinNo) || 0) + 1;
+        pinPollFailures.set(pinNo, failures);
+        if (!pinWallets.has(pinNo)) {
+          await dropPinWallet(pinNo, `new wallet failed: ${pinError.message}`);
+        } else if (DEAD_CHANNEL_RE.test(pinError.message)) {
+          await dropPinWallet(pinNo, "SDK shut the wallet's connection down");
+        } else if (failures >= WALLET_REBUILD_AFTER_FAILURES) {
+          await dropPinWallet(pinNo, `${failures} failed polls in a row`);
+        }
       }
     }
 
@@ -344,6 +468,126 @@ const checkForTokenPayments = async () => {
 
 
 // ============================================================================
+// Lightning Invoices
+// ============================================================================
+
+const createLightningInvoice = async (pinNo) => {
+  const paymentRequest = pinPaymentAddresses.get(pinNo);
+  if (!paymentRequest || !baselinedPins.has(pinNo)) {
+    throw new Error(`pin ${pinNo} is not ready`);
+  }
+
+  try {
+    const wallet = await getWalletForProduct(pinNo);
+    const amountSats = paymentRequest.amount;
+    const req = await wallet.createLightningInvoice({ amountSats, expirySeconds: LN_INVOICE_TTL_S });
+    // SDK shapes vary slightly across versions; take what we can find (same as vendd).
+    const invoice = req?.invoice?.encodedInvoice ?? req?.encodedInvoice ?? req?.invoice;
+    if (typeof invoice !== "string" || !invoice.toLowerCase().startsWith("ln") || !req?.id) {
+      throw new Error("could not read the Lightning invoice from the SDK response");
+    }
+
+    const now = Date.now();
+    const entry = { id: req.id, pinNo, amountSats, createdAt: now, expiresAt: now + LN_INVOICE_TTL_S * 1000, status: "pending" };
+    lightningInvoices.set(entry.id, entry);
+    lightningOpenUntil.set(pinNo, Math.max(lightningOpenUntil.get(pinNo) || 0, entry.expiresAt + LN_GRACE_MS));
+    lightningStats.created++;
+    console.log(`[Spark] ⚡ Lightning invoice for pin ${pinNo} (${getPinName(pinNo)}): ${amountSats} sats, request ${entry.id}`);
+    return { id: entry.id, pin: pinNo, amountSats, invoice, expiresAt: entry.expiresAt };
+  } catch (error) {
+    lightningStats.lastError = { at: Date.now(), message: error.message };
+    throw error;
+  }
+};
+
+const checkLightningInvoices = async () => {
+  // Status checks can be slow; never run two passes at once (vendd double-vended that way).
+  if (lightningCheckInProgress || lightningInvoices.size === 0) {
+    return;
+  }
+  lightningCheckInProgress = true;
+
+  try {
+    for (const entry of lightningInvoices.values()) {
+      if (entry.status !== "pending") {
+        continue;
+      }
+      if (Date.now() > entry.expiresAt + LN_GRACE_MS) {
+        entry.status = "expired";
+        lightningStats.expired++;
+        continue;
+      }
+      // A pin waiting for a wallet rebuild is left to the poll loop, which owns the backoff.
+      if (!pinWallets.has(entry.pinNo)) {
+        continue;
+      }
+
+      try {
+        const r = await pinWallets.get(entry.pinNo).getLightningReceiveRequest(entry.id);
+        const status = String(r?.status ?? r?.invoice?.status ?? "").toUpperCase();
+        if (entry.status !== "pending" || !LN_PAID_STATUSES.has(status)) {
+          continue;
+        }
+
+        entry.status = "paid"; // set before anything else so no later pass can dispense again
+        const { pinNo, amountSats } = entry;
+        lightningOpenUntil.set(pinNo, Math.max(lightningOpenUntil.get(pinNo) || 0, Date.now() + LN_GRACE_MS));
+        lightningStats.paid++;
+        lightningStats.lastPaidAt = Date.now();
+        recordDetection(pinNo);
+
+        console.log(`[Spark] ✅ LIGHTNING PAYMENT RECEIVED for pin ${pinNo}: ${amountSats} sats (${status}, request ${entry.id})`);
+        console.log(`[Spark] 🥤 Dispensing for pin ${pinNo}...`);
+        logPayment(pinNo, "sats", amountSats, "lightning");
+        dispenseFromPayments(pinNo, "sats");
+        notifyPaymentSuccess(pinNo, "lightning", getPinName(pinNo), "sats", amountSats);
+      } catch (error) {
+        lightningStats.lastError = { at: Date.now(), message: error.message };
+        console.error(`[Spark] Error checking Lightning invoice ${entry.id} for pin ${entry.pinNo}:`, error.message);
+      }
+    }
+
+    // Forget settled invoices an hour after they expire.
+    for (const [id, entry] of lightningInvoices) {
+      if (entry.status !== "pending" && Date.now() - entry.expiresAt > 60 * 60 * 1000) {
+        lightningInvoices.delete(id);
+      }
+    }
+  } finally {
+    lightningCheckInProgress = false;
+  }
+};
+
+const LIGHTNING_CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
+// POST /lightning-invoice {"address": "<drink's Spark address>"} or {"pin": 516}
+//   → { id, pin, amountSats, invoice, expiresAt }
+// The kiosk calls this from the browser, like /payment-events, hence the CORS headers.
+const setupLightningInvoiceEndpoint = (app) => {
+  app.options("/lightning-invoice", (req, res) => res.set(LIGHTNING_CORS).sendStatus(204));
+  app.post("/lightning-invoice", require("express").json(), async (req, res) => {
+    res.set(LIGHTNING_CORS);
+    const { address, pin } = req.body || {};
+    const pinNo = pin != null
+      ? parseInt(pin)
+      : [...pinPaymentAddresses.values()].find((p) => p.address === address)?.pinNo;
+    if (!pinNo || !pinPaymentAddresses.has(pinNo)) {
+      return res.status(400).json({ error: "unknown drink" });
+    }
+    try {
+      res.json(await createLightningInvoice(pinNo));
+    } catch (error) {
+      console.error(`[Spark] Lightning invoice for pin ${pinNo} failed:`, error.message);
+      res.status(503).json({ error: "Lightning is unavailable right now" });
+    }
+  });
+};
+
+// ============================================================================
 // Treasury Management
 // ============================================================================
 
@@ -374,7 +618,7 @@ const sweepAllFundsToTreasury = async () => {
       try {
         const pinWallet = await getWalletForProduct(pinNo);
         const balance = await pinWallet.getBalance();
-        const availableSats = Number(balance.balance);
+        const availableSats = spendableSats(balance);
         const sweptItems = [];
 
         // Check and sweep sats. Skip sats the payment detector hasn't seen yet so
@@ -525,6 +769,16 @@ const getSparkHealth = () => {
     pollInProgress,
     streamsDisconnectedSince: Object.fromEntries(streamDisconnectedAt),
     unmatchedSweeps,
+    walletRebuilds: walletRebuildCount,
+    lastWalletRebuild,
+    walletRebuildsPending: Object.fromEntries(
+      [...walletRebuilds].map(([pinNo, r]) => [pinNo, { attempts: r.attempts, nextAt: r.nextAt, reason: r.reason }])
+    ),
+    lightningInvoices: {
+      ...lightningStats,
+      open: [...lightningInvoices.values()].filter((e) => e.status === "pending").length,
+    },
+    unclaimedSats: Object.fromEntries(unclaimedSats),
   };
 };
 
@@ -574,6 +828,7 @@ const startSparkListener = async () => {
     setInterval(async () => {
       await checkForTokenPayments();
     }, POLL_INTERVAL_MS);
+    setInterval(checkLightningInvoices, LN_POLL_MS);
 
     // Check if treasury is configured
     const treasuryAddress = getTreasuryAddress();
@@ -601,4 +856,14 @@ const startSparkListener = async () => {
 module.exports = {
   startSparkListener,
   getSparkHealth,
+  setupLightningInvoiceEndpoint,
+  // For tests only.
+  _test: {
+    setSparkWallet: (cls) => { SparkWallet = cls; },
+    loadPin,
+    checkForTokenPayments,
+    createLightningInvoice,
+    checkLightningInvoices,
+    pinWallets,
+  },
 };

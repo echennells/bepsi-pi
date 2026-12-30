@@ -7,8 +7,15 @@ const WebSocket = require("ws");
 //   listener forever;
 // - a heartbeat drops a connection nothing has come back on for a while (on 2026-10-28 the
 //   LNbits socket died silently and Lightning payments went undispensed for 6.5 hours);
+// - a connection that opens but isn't ready in time is dropped too (on 2026-11-17 an EVM
+//   socket got one of its two subscriptions confirmed and sat half set up for hours, its
+//   heartbeat answered the whole time);
 // - a closed connection reconnects with backoff, moving on to the next URL after one that
-//   didn't last;
+//   didn't last, and back to the first URL (the first choice) after one that did, so a
+//   socket that failed over doesn't stay on a backup for good (after the 2026-11-28 outage
+//   the Polygon socket sat on its backup, dRPC, whose free tier the Hyperliquid socket needs);
+// - every disconnect's cause (an error, a drop, or the server's close code) is logged and
+//   kept in /health lastError, so an alert names why the connection is down now;
 // - a bad URL or a handler that throws is logged as a failure instead of crashing the app;
 // - logs and /health name the host only, never the path or query (API keys, the LNbits
 //   websocket id).
@@ -16,9 +23,11 @@ const DEFAULTS = {
   handshakeTimeoutMs: 15 * 1000,
   heartbeatMs: 30 * 1000,
   silenceLimitMs: 75 * 1000,
+  // An open connection that hasn't called ready() by then is dropped and retried.
+  readyTimeoutMs: 30 * 1000,
   reconnectMinMs: 5 * 1000,
   reconnectMaxMs: 5 * 60 * 1000,
-  // A connection that lasted this long retries the same URL with the backoff reset.
+  // A connection that lasted this long retries the first URL with the backoff reset.
   stableMs: 60 * 1000,
   // While a server keeps failing, log the first failure and then at most this often.
   failureLogEveryMs: 15 * 60 * 1000,
@@ -44,6 +53,8 @@ const describe = (e) =>
 //   onMessage(conn, data)  every message
 //   heartbeat(conn)        every heartbeatMs while open (default: a websocket ping); may
 //                          conn.drop() it
+//   notReadyDetail()       what is still missing, for the log when ready() didn't come in
+//                          time (optional)
 // plus any DEFAULTS to override, and createSocket for tests.
 const createResilientSocket = (options) => {
   const o = {
@@ -57,6 +68,7 @@ const createResilientSocket = (options) => {
   const { label, urls } = o;
   const health = {
     host: hostOf(urls[0]),
+    firstChoiceHost: hostOf(urls[0]),
     connected: false,
     connectedSince: null,
     disconnectedSince: null,
@@ -73,9 +85,12 @@ const createResilientSocket = (options) => {
   let isOpen = false;
   let openedAt = null;
   let heartbeat = null;
+  let readyTimer = null;
   let closeReason = null;
   let failuresInRow = 0;
   let lastFailureLogAt = 0;
+  // Connection attempts since the last time it was ready, for the "connected" log line.
+  let attempts = 0;
 
   const heard = () => {
     health.lastHeardAt = Date.now();
@@ -100,11 +115,15 @@ const createResilientSocket = (options) => {
     },
     // The connection can carry payments now (LNbits: open; EVM: every token subscribed).
     ready() {
+      clearTimeout(readyTimer);
       if (health.connected) return;
-      const downFor = health.reconnects > 0 ? ` (was down ${Math.round((Date.now() - health.disconnectedSince) / 1000)}s)` : "";
+      const notes = [];
+      if (health.reconnects > 0) notes.push(`was down ${Math.round((Date.now() - health.disconnectedSince) / 1000)}s`);
+      if (attempts > 1) notes.push(`${attempts} attempts`);
       Object.assign(health, { connected: true, connectedSince: Date.now(), disconnectedSince: null });
       failuresInRow = 0;
-      console.log(`[${label}] connected via ${health.host}${downFor}`);
+      attempts = 0;
+      console.log(`[${label}] connected via ${health.host}${notes.length ? ` (${notes.join(", ")})` : ""}`);
     },
     send(data) {
       if (isOpen) socket.send(data);
@@ -116,6 +135,7 @@ const createResilientSocket = (options) => {
     stop() {
       stopped = true;
       clearTimeout(reconnectTimer);
+      clearTimeout(readyTimer);
       clearInterval(heartbeat);
       if (socket) socket.terminate();
     },
@@ -142,6 +162,7 @@ const createResilientSocket = (options) => {
     const closedHost = health.host;
     if (openedAt !== null && Date.now() - openedAt >= o.stableMs) {
       delayMs = o.reconnectMinMs;
+      urlIndex = 0;
     } else {
       urlIndex = (urlIndex + 1) % urls.length;
     }
@@ -156,7 +177,7 @@ const createResilientSocket = (options) => {
       lastFailureLogAt = Date.now();
       const inRow = failuresInRow > 1 ? `, ${failuresInRow} failed attempts in a row` : "";
       console.log(
-        `[${label}] connection to ${closedHost} closed (${closeReason || "by the server"}${inRow}), ` +
+        `[${label}] connection to ${closedHost} closed (${closeReason}${inRow}), ` +
           `retrying via ${hostOf(urls[urlIndex])} in ${delayMs / 1000}s`,
       );
     }
@@ -169,6 +190,7 @@ const createResilientSocket = (options) => {
     health.host = hostOf(url);
     openedAt = null;
     closeReason = null;
+    attempts++;
     let s;
     try {
       s = o.createSocket(url, { handshakeTimeout: o.handshakeTimeoutMs });
@@ -189,6 +211,13 @@ const createResilientSocket = (options) => {
       openedAt = Date.now();
       heard();
       heartbeat = setInterval(beat, o.heartbeatMs);
+      // Set before onOpen, which may call ready() (and clear it) straight away.
+      readyTimer = setTimeout(() => {
+        if (!current() || health.connected) return;
+        let detail = "";
+        if (o.notReadyDetail) guarded("notReadyDetail", () => (detail = `: ${o.notReadyDetail()}`));
+        conn.drop(`not ready ${Math.round(o.readyTimeoutMs / 1000)}s after opening${detail}`);
+      }, o.readyTimeoutMs);
       guarded("connection setup", () => o.onOpen(conn));
     });
     s.on("message", (data) => {
@@ -203,11 +232,17 @@ const createResilientSocket = (options) => {
       closeReason = closeReason || describe(e);
       health.lastError = { at: Date.now(), message: describe(e) };
     });
-    s.on("close", () => {
+    s.on("close", (code, reason) => {
       if (!current()) return;
       socket = null;
       isOpen = false;
       clearInterval(heartbeat);
+      clearTimeout(readyTimer);
+      if (!closeReason) {
+        const said = reason && reason.length ? `: ${describe(reason.toString())}` : "";
+        closeReason = code ? `by the server, code ${code}${said}` : "by the server";
+      }
+      health.lastError = { at: Date.now(), message: closeReason };
       scheduleReconnect();
     });
   };

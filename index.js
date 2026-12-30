@@ -6,7 +6,7 @@ const { startSolanaListener } = require("./src/listeners/solanaL");
 const { startMachineChecker } = require("./src/listeners/machineL");
 const { startArkadeListener } = require("./src/listeners/arkadeL");
 const { startLightningListener } = require("./src/listeners/lightningL");
-const { startSparkListener } = require("./src/listeners/sparkL");
+const { startSparkListener, setupLightningInvoiceEndpoint } = require("./src/listeners/sparkL");
 const { isServiceEnabled } = require("./src/env");
 const { setupPaymentEvents } = require("./src/payment-events");
 const { startLedger } = require("./src/ledger");
@@ -102,6 +102,7 @@ const main = async () => {
 
   if (isServiceEnabled("spark")) {
     try {
+      setupLightningInvoiceEndpoint(app);
       startSparkListener();
     } catch (error) {
       console.error("❌ [Spark] Listener failed to start:", error.message);

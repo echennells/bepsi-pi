@@ -77,6 +77,11 @@ const NETWORKS = {
     implementation: "EVM",
     name: "Hyperliquid",
     rpc: "https://rpc.hyperliquid.xyz/evm",
+    // On 2026-12-10 rpc.hyperliquid.xyz answered every eth_getLogs with "rate limited" for
+    // 6+ hours (from DCTRL and from Tor alike) while eth_blockNumber still worked, and with no
+    // backup the poll was down. dRPC's free plan caps eth_getLogs at 100 blocks (the range
+    // shrinks to fit); Hypurrscan answers but slowly (~17 s per call), so it goes last.
+    rpcFallbacks: ["https://hyperliquid.drpc.org", "https://rpc.hypurrscan.io"],
     // rpc.hyperliquid.xyz has no websocket.
     wss: ["wss://hyperliquid.drpc.org"],
     paymentAddress: HYPEREVM_PAYMENT_ADDRESS,
